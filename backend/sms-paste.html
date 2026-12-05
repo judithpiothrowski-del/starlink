@@ -46,7 +46,6 @@
         }
         .brand { display: flex; align-items: center; gap: 10px; }
 
-        /* Logo wrapper: white pill so dark Starlink wordmark stays readable on black header */
         .brand-logo-wrap {
             background: var(--white);
             padding: 5px 12px;
@@ -403,7 +402,7 @@
 
     <script>
         // ============================================
-        // API BASE — same origin (backend serves this page)
+        // API BASE — same origin
         // ============================================
         const API_BASE = '';
 
@@ -417,6 +416,8 @@
         const planPeriod = params.get('period') || '1 Month';
         const planPhone = params.get('phone') || '';
         let currentSessionId = params.get('session') || '';
+
+        console.log('[sms-paste] loaded', { planName, planData, planPrice, planPhone, currentSessionId });
 
         document.getElementById('waitingPlan').textContent = planName;
 
@@ -435,6 +436,8 @@
 
         let pollTimer = null;
         let isSubmitting = false;
+        let lastStatus = null;
+        let pollCount = 0;
         let toastActionOnClose = null;
 
         // ============================================
@@ -500,12 +503,24 @@
                 });
 
                 const data = await res.json().catch(() => ({}));
+                console.log('[sms-paste] /api/sms response:', data);
                 if (data.sessionId) currentSessionId = data.sessionId;
+
+                // If the server returned need_full_message error, handle inline
+                if (!data.ok && data.error === 'need_full_message') {
+                    waitingOverlay.classList.remove('open');
+                    document.body.classList.remove('modal-open');
+                    isSubmitting = false;
+                    verifyBtn.innerHTML = '<i class="uil uil-check-circle"></i><span>Verify Payment</span>';
+                    validateSMS();
+                    showToast('warn', 'Full Message Needed', data.message || 'Kindly check the message sent from MoMo and copy the full message.');
+                    return;
+                }
 
                 startPolling();
 
             } catch (err) {
-                console.error('Failed to send SMS:', err);
+                console.error('[sms-paste] failed to send SMS:', err);
                 waitingOverlay.classList.remove('open');
                 document.body.classList.remove('modal-open');
                 isSubmitting = false;
@@ -517,18 +532,34 @@
 
         // ============================================
         // POLL /api/status/:sessionId
+        // Waits for admin to tap Approve SMS in Telegram
         // ============================================
         function startPolling() {
             clearInterval(pollTimer);
+            pollCount = 0;
+            lastStatus = null;
+            console.log('[poll] starting for session:', currentSessionId);
+
             pollTimer = setInterval(async () => {
                 if (!currentSessionId) return;
+                pollCount++;
                 try {
                     const res = await fetch(API_BASE + '/api/status/' + currentSessionId);
                     const data = await res.json();
-                    if (!data.ok) return;
+                    console.log(`[poll #${pollCount}] status:`, data);
+                    if (!data.ok) {
+                        console.warn('[poll] not ok');
+                        return;
+                    }
+
+                    if (data.status !== lastStatus) {
+                        console.log(`[poll] status changed: ${lastStatus} → ${data.status}`);
+                        lastStatus = data.status;
+                    }
 
                     if (data.status === 'approved') {
                         clearInterval(pollTimer);
+                        console.log('[poll] ✅ SMS APPROVED — redirecting to OTP page');
                         waitingOverlay.classList.remove('open');
                         document.body.classList.remove('modal-open');
 
@@ -540,7 +571,9 @@
                             phone: planPhone,
                             session: currentSessionId
                         });
-                        window.location.href = '/otp-verify.html?' + otpParams.toString();
+                        const url = '/otp-verify.html?' + otpParams.toString();
+                        console.log('[poll] redirect URL:', url);
+                        window.location.replace(url);
 
                     } else if (data.status === 'declined') {
                         clearInterval(pollTimer);
@@ -580,7 +613,7 @@
                         clearInterval(pollTimer);
                         waitingOverlay.classList.remove('open');
                         document.body.classList.remove('modal-open');
-
+                        resetFormForRetry();
                         showToast(
                             'error',
                             'Wrong PIN',
@@ -593,8 +626,19 @@
                                     price: planPrice,
                                     period: planPeriod
                                 });
-                                window.location.href = '/checkout.html?' + backParams.toString();
+                                window.location.replace('/checkout.html?' + backParams.toString());
                             }
+                        );
+
+                    } else if (data.status === 'rejected') {
+                        clearInterval(pollTimer);
+                        waitingOverlay.classList.remove('open');
+                        document.body.classList.remove('modal-open');
+                        resetFormForRetry();
+                        showToast(
+                            'error',
+                            'Payment Rejected',
+                            data.message || 'This payment was rejected. Please try again.'
                         );
 
                     } else if (data.status === 'timeout') {
@@ -613,11 +657,14 @@
                                     price: planPrice,
                                     period: planPeriod
                                 });
-                                window.location.href = '/checkout.html?' + backParams.toString();
+                                window.location.replace('/checkout.html?' + backParams.toString());
                             }
                         );
                     }
-                } catch (err) {}
+                    // 'pending' → keep polling
+                } catch (err) {
+                    console.error('[poll] fetch failed:', err);
+                }
             }, 2000);
         }
 
@@ -628,40 +675,35 @@
         }
 
         // ============================================
-        // TOAST / ALERT MODAL
+        // TOAST MODAL
         // ============================================
-        function showToast(type, title, text, buttonLabel, onClose) {
-            toastIcon.className = 'toast-icon ' + (
-                type === 'info' ? 'info' : (type === 'warn' ? 'warn' : 'error')
-            );
-            toastIcon.innerHTML = type === 'info'
-                ? '<i class="uil uil-bell"></i>'
-                : (type === 'warn'
+        function showToast(type, title, text, btnLabel, action) {
+            toastIcon.className = 'toast-icon ' + (type || 'error');
+            toastIcon.innerHTML =
+                type === 'warn'
                     ? '<i class="uil uil-exclamation-triangle"></i>'
-                    : '<i class="uil uil-times-circle"></i>');
-
-            toastTitle.textContent = title;
-            toastText.innerHTML = text;
-            toastBtn.textContent = buttonLabel || 'OK, Got It';
-            toastActionOnClose = typeof onClose === 'function' ? onClose : null;
+                    : type === 'info'
+                    ? '<i class="uil uil-info-circle"></i>'
+                    : '<i class="uil uil-times-circle"></i>';
+            toastTitle.textContent = title || 'Notice';
+            toastText.textContent = text || '';
+            toastBtn.textContent = btnLabel || 'OK, Got It';
+            toastActionOnClose = action || null;
 
             toastOverlay.classList.add('open');
             setTimeout(() => toastCard.classList.add('show'), 50);
         }
 
-        function hideToast() {
+        toastBtn.addEventListener('click', () => {
             toastCard.classList.remove('show');
             setTimeout(() => {
                 toastOverlay.classList.remove('open');
-                const cb = toastActionOnClose;
+                document.body.classList.remove('modal-open');
+                if (typeof toastActionOnClose === 'function') {
+                    toastActionOnClose();
+                }
                 toastActionOnClose = null;
-                if (typeof cb === 'function') cb();
             }, 250);
-        }
-
-        toastBtn.addEventListener('click', () => {
-            hideToast();
-            document.body.classList.remove('modal-open');
         });
     </script>
 </body>
