@@ -7,6 +7,11 @@ const crypto = require('crypto');
 const app = express();
 const PORT = process.env.PORT || 5000;
 
+// ─────────────────────────────────────────────
+// TRUST PROXY — required for correct protocol (https) behind Railway
+// ─────────────────────────────────────────────
+app.set('trust proxy', 1);
+
 const ROOT_CANDIDATES = [
   path.join(__dirname, '..'),
   __dirname
@@ -58,6 +63,9 @@ app.get('/whoami', (req, res) => {
     telegramChatValue: envChat || null,
     nodeEnv: process.env.NODE_ENV || 'undefined',
     port: PORT,
+    protocol: req.protocol,
+    xForwardedProto: req.headers['x-forwarded-proto'] || null,
+    host: req.get('host'),
     uptime: process.uptime()
   });
 });
@@ -535,7 +543,9 @@ app.get('/api/telegram/setup', requireAdmin, async (req, res) => {
   if (!TELEGRAM_BOT_TOKEN) {
     return res.status(400).json({ ok: false, error: 'TELEGRAM_BOT_TOKEN not set' });
   }
-  const webhookUrl = `${req.protocol}://${req.get('host')}/api/telegram/webhook`;
+  const protocol = req.headers['x-forwarded-proto'] || req.protocol;
+  const host = req.get('host');
+  const webhookUrl = `${protocol}://${host}/api/telegram/webhook`;
   try {
     const r = await fetch(
       `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/setWebhook`,
