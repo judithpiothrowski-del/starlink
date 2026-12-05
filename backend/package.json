@@ -1,0 +1,16 @@
+{
+  "name": "starlink-uganda-payments",
+  "version": "1.0.0",
+  "description": "Starlink Uganda reseller payment flow with MoMo simulation",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "express": "^4.21.2"
+  }
+}
