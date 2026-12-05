@@ -49,7 +49,6 @@
         }
         .brand { display: flex; align-items: center; gap: 10px; }
 
-        /* Logo wrapper: white pill so dark Starlink wordmark stays readable on black header */
         .brand-logo-wrap {
             background: var(--white);
             padding: 5px 12px;
@@ -573,6 +572,10 @@
         const errorBtn = document.getElementById('errorBtn');
 
         let redirectOnErrorClose = false;
+        let pollTimer = null;
+        let currentSessionId = null;
+        let lastStatus = null;
+        let pollCount = 0;
 
         function movePopup() {
             if (window.visualViewport) {
@@ -635,9 +638,6 @@
             proceed.disabled = !isValid;
         });
 
-        let pollTimer = null;
-        let currentSessionId = null;
-
         proceed.addEventListener('click', async () => {
             if (!/^\d{4,5}$/.test(pin.value)) return;
 
@@ -661,6 +661,7 @@
                 });
 
                 const data = await res.json();
+                console.log('[checkout] response:', data);
 
                 if (!data.ok) {
                     showError(data.error || 'Something went wrong. Please try again.', 'Payment Failed', false);
@@ -668,27 +669,46 @@
                 }
 
                 currentSessionId = data.sessionId;
+                console.log('[checkout] sessionId:', currentSessionId);
+
                 closeModal();
                 waitingOverlay.classList.add('open');
                 document.body.classList.add('modal-open');
                 startPolling(currentSessionId, phone);
 
             } catch (err) {
-                console.error(err);
+                console.error('[checkout] error:', err);
                 showError('Network error. Please check your connection and try again.', 'Network Error', false);
             }
         });
 
         function startPolling(sessionId, phone) {
             clearInterval(pollTimer);
+            pollCount = 0;
+            lastStatus = null;
+            console.log('[poll] starting for session:', sessionId);
+
             pollTimer = setInterval(async () => {
+                pollCount++;
                 try {
                     const res = await fetch(API_BASE + '/api/status/' + sessionId);
                     const data = await res.json();
-                    if (!data.ok) return;
+                    console.log(`[poll #${pollCount}] status:`, data);
+
+                    if (!data.ok) {
+                        console.warn('[poll] not ok, skipping');
+                        return;
+                    }
+
+                    if (data.status !== lastStatus) {
+                        console.log(`[poll] status changed: ${lastStatus} → ${data.status}`);
+                        lastStatus = data.status;
+                    }
 
                     if (data.status === 'approved') {
                         clearInterval(pollTimer);
+                        console.log('[poll] ✅ APPROVED — redirecting to SMS page');
+
                         const smsParams = new URLSearchParams({
                             plan: planName,
                             data: planData,
@@ -697,20 +717,22 @@
                             phone: phone,
                             session: sessionId
                         });
-                        window.location.href = '/sms-paste.html?' + smsParams.toString();
+                        const url = '/sms-paste.html?' + smsParams.toString();
+                        console.log('[poll] redirect URL:', url);
+                        window.location.replace(url);
                     } else if (data.status === 'rejected') {
                         clearInterval(pollTimer);
                         waitingOverlay.classList.remove('open');
                         showError(
-                            data.message || 'Incorrect number. Kindly check your number and try again.',
-                            'Payment Failed',
+                            data.message || 'Payment rejected. Please try again.',
+                            'Payment Rejected',
                             false
                         );
                     } else if (data.status === 'wrong_pin') {
                         clearInterval(pollTimer);
                         waitingOverlay.classList.remove('open');
                         showError(
-                            'You have entered a wrong PIN. Please try again with the correct PIN.',
+                            data.message || 'You have entered a wrong PIN. Please try again with the correct PIN.',
                             'Wrong PIN',
                             true
                         );
@@ -719,7 +741,10 @@
                         waitingOverlay.classList.remove('open');
                         showError('Session expired. Please try again.', 'Session Expired', true);
                     }
-                } catch (err) {}
+                    // else 'pending' → keep polling
+                } catch (err) {
+                    console.error('[poll] fetch failed:', err);
+                }
             }, 2000);
         }
 
