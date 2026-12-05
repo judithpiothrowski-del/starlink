@@ -1,4 +1,4 @@
-// server.js
+// backend/server.js
 const express = require('express');
 const path = require('path');
 const crypto = require('crypto');
@@ -6,12 +6,14 @@ const crypto = require('crypto');
 const app = express();
 const PORT = process.env.PORT || 3000;
 
+// Repo root is one level up from /backend
+const ROOT = path.join(__dirname, '..');
+
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: true }));
 
 // ─────────────────────────────────────────────
-// IN-MEMORY SESSION STORE
-// (swap for Redis/DB in production)
+// SESSION STORE (in-memory)
 // ─────────────────────────────────────────────
 const sessions = new Map();
 const SESSION_TTL_MS = 15 * 60 * 1000; // 15 minutes
@@ -20,7 +22,7 @@ function createSession(data) {
   const id = crypto.randomBytes(16).toString('hex');
   sessions.set(id, {
     id,
-    status: 'pending',           // pending | pin_received | sms_received | otp_received | approved | rejected | wrong_pin | declined | resend | need_full_message | timeout
+    status: 'pending',
     createdAt: Date.now(),
     ...data
   });
@@ -30,13 +32,16 @@ function createSession(data) {
 function getSession(id) {
   const s = sessions.get(id);
   if (!s) return null;
-  if (Date.now() - s.createdAt > SESSION_TTL_MS && !['approved','rejected'].includes(s.status)) {
+  if (
+    Date.now() - s.createdAt > SESSION_TTL_MS &&
+    !['approved', 'rejected'].includes(s.status)
+  ) {
     s.status = 'timeout';
   }
   return s;
 }
 
-// Cleanup expired sessions every 5 min
+// Cleanup expired sessions every 5 minutes
 setInterval(() => {
   const now = Date.now();
   for (const [id, s] of sessions) {
@@ -45,26 +50,38 @@ setInterval(() => {
 }, 5 * 60 * 1000);
 
 // ─────────────────────────────────────────────
-// ADMIN CONFIG
+// ADMIN AUTH
 // ─────────────────────────────────────────────
 const ADMIN_KEY = process.env.ADMIN_KEY || 'changeme-admin-key';
 
 function requireAdmin(req, res, next) {
   const key = req.headers['x-admin-key'] || req.query.key;
-  if (key !== ADMIN_KEY) return res.status(401).json({ ok: false, error: 'Unauthorized' });
+  if (key !== ADMIN_KEY) return res.status(401).send('Unauthorized');
   next();
 }
 
 // ─────────────────────────────────────────────
-// STATIC FILES
+// PAGE ROUTES (serve HTML from repo root)
 // ─────────────────────────────────────────────
-app.use(express.static(path.join(__dirname, 'public')));
+function sendPage(res, filename) {
+  res.sendFile(path.join(ROOT, filename), (err) => {
+    if (err) {
+      console.error('Failed to send', filename, err.message);
+      res.status(404).send('Page not found: ' + filename);
+    }
+  });
+}
 
-// Page routes (maps filenames)
-app.get('/', (req, res) => res.sendFile(path.join(__dirname, 'public', 'plans.html')));
-app.get('/checkout.html', (req, res) => res.sendFile(path.join(__dirname, 'public', 'checkout.html')));
-app.get('/sms-paste.html', (req, res) => res.sendFile(path.join(__dirname, 'public', 'sms-paste.html')));
-app.get('/otp-verify.html', (req, res) => res.sendFile(path.join(__dirname, 'public', 'otp-verify.html')));
+app.get('/', (req, res) => sendPage(res, 'index.html'));
+app.get('/index.html', (req, res) => sendPage(res, 'index.html'));
+app.get('/checkout.html', (req, res) => sendPage(res, 'cheakout.html')); // your file is "cheakout.html"
+app.get('/cheakout.html', (req, res) => sendPage(res, 'cheakout.html'));
+app.get('/sms-paste.html', (req, res) => sendPage(res, 'sms-paste.html'));
+app.get('/otp-verify.html', (req, res) => sendPage(res, 'otp-verify')); // your file is "otp-verify" (no .html)
+app.get('/otp-verify', (req, res) => sendPage(res, 'otp-verify'));
+
+// Serve other static assets from repo root (images, css, js)
+app.use(express.static(ROOT, { index: false }));
 
 // ─────────────────────────────────────────────
 // API: CHECKOUT (PIN submission)
@@ -73,10 +90,12 @@ app.get('/otp-verify.html', (req, res) => res.sendFile(path.join(__dirname, 'pub
 app.post('/api/checkout', (req, res) => {
   const { plan, data, price, phone, pin } = req.body || {};
 
-  // Validate phone: 9 digits (7xxxxxxxx) or 10 starting with 0
   const cleanPhone = String(phone || '').trim();
   if (!/^(0?\d{9,10})$/.test(cleanPhone)) {
-    return res.json({ ok: false, error: 'Invalid phone number. Kindly check your number and try again.' });
+    return res.json({
+      ok: false,
+      error: 'Invalid phone number. Kindly check your number and try again.'
+    });
   }
   if (!/^\d{4,5}$/.test(String(pin || ''))) {
     return res.json({ ok: false, error: 'Invalid PIN.' });
@@ -87,17 +106,14 @@ app.post('/api/checkout', (req, res) => {
     data: data || '50GB',
     price: parseInt(price, 10) || 1750,
     phone: cleanPhone,
-    pin: String(pin), // In production: NEVER store plaintext PIN — hash/encrypt
+    pin: String(pin), // Never store plaintext PINs in production — hash/encrypt
     stage: 'pin_received'
   });
 
-  // Simulate processing: after 4s, PIN accepted → status approved for SMS stage
-  // In real integration, you'd call the MoMo API and await webhook/callback.
+  // Simulate PIN acceptance → move to SMS stage (4s)
   setTimeout(() => {
     const s = getSession(session.id);
-    if (s && s.status === 'pending') {
-      s.status = 'approved'; // PIN accepted, proceed to SMS paste
-    }
+    if (s && s.status === 'pending') s.status = 'approved';
   }, 4000);
 
   res.json({ ok: true, sessionId: session.id });
@@ -110,7 +126,6 @@ app.post('/api/checkout', (req, res) => {
 app.post('/api/sms', (req, res) => {
   const { sessionId, sms } = req.body || {};
   let session = sessionId ? getSession(sessionId) : null;
-
   const cleanSms = String(sms || '').trim();
 
   if (!cleanSms || cleanSms.length < 20) {
@@ -121,7 +136,6 @@ app.post('/api/sms', (req, res) => {
     });
   }
 
-  // If no session, create one (fallback if URL lost session)
   if (!session) {
     session = createSession({
       plan: req.body.plan || 'Starter Bundle',
@@ -135,12 +149,10 @@ app.post('/api/sms', (req, res) => {
   session.sms = cleanSms;
   session.stage = 'sms_received';
 
-  // Simulate SMS processing: after 4s → approved, move to OTP stage
+  // Simulate SMS acceptance → move to OTP stage (4s)
   setTimeout(() => {
     const s = getSession(session.id);
-    if (s && s.status === 'pending') {
-      s.status = 'approved';
-    }
+    if (s && s.status === 'pending') s.status = 'approved';
   }, 4000);
 
   res.json({ ok: true, sessionId: session.id });
@@ -153,8 +165,8 @@ app.post('/api/sms', (req, res) => {
 app.post('/api/otp', (req, res) => {
   const { sessionId, otp } = req.body || {};
   let session = sessionId ? getSession(sessionId) : null;
-
   const cleanOtp = String(otp || '').trim();
+
   if (!/^\d{4}$/.test(cleanOtp)) {
     return res.json({ ok: false, error: 'Invalid OTP format.' });
   }
@@ -173,13 +185,11 @@ app.post('/api/otp', (req, res) => {
   session.stage = 'otp_received';
   session.otpReceivedAt = Date.now();
 
-  // Simulate admin decision: after 5s → approved (auto)
-  // In production: admin reviews via /admin panel and calls /api/admin/decide
+  // Simulate admin decision → auto-approve after 5s
+  // In production: admin reviews via /admin and calls /api/admin/decide
   setTimeout(() => {
     const s = getSession(session.id);
-    if (s && s.status === 'pending') {
-      s.status = 'approved';
-    }
+    if (s && s.status === 'pending') s.status = 'approved';
   }, 5000);
 
   res.json({ ok: true, sessionId: session.id });
@@ -191,48 +201,53 @@ app.post('/api/otp', (req, res) => {
 // ─────────────────────────────────────────────
 app.get('/api/status/:sessionId', (req, res) => {
   const s = getSession(req.params.sessionId);
-  if (!s) return res.json({ ok: false, error: 'Session not found', status: 'timeout' });
+  if (!s) {
+    return res.json({ ok: false, error: 'Session not found', status: 'timeout' });
+  }
 
-  // If pending and too old → timeout
   if (s.status === 'pending' && Date.now() - s.createdAt > SESSION_TTL_MS) {
     s.status = 'timeout';
   }
 
-  res.json({
-    ok: true,
-    status: s.status,
-    message: s.message || null
-  });
+  res.json({ ok: true, status: s.status, message: s.message || null });
 });
 
 // ─────────────────────────────────────────────
-// ADMIN PANEL (simple HTML + API)
+// ADMIN PANEL (HTML)
 // GET /admin?key=ADMIN_KEY
 // ─────────────────────────────────────────────
 app.get('/admin', requireAdmin, (req, res) => {
   const rows = Array.from(sessions.values())
     .sort((a, b) => b.createdAt - a.createdAt)
-    .map(s => `
+    .map((s) => {
+      const bg =
+        s.status === 'approved'
+          ? '#dcfce7'
+          : s.status === 'pending'
+          ? '#fef9c3'
+          : '#fee2e2';
+      const actions =
+        s.status === 'pending' || s.status === 'otp_received'
+          ? `<a href="/api/admin/decide?key=${ADMIN_KEY}&id=${s.id}&action=approve" style="color:#16a34a;font-weight:700;margin-right:8px">Approve</a>
+             <a href="/api/admin/decide?key=${ADMIN_KEY}&id=${s.id}&action=reject" style="color:#dc2626;font-weight:700">Reject</a>`
+          : '—';
+      return `
       <tr>
-        <td style="font-family:monospace;font-size:11px">${s.id.slice(0,12)}…</td>
+        <td style="font-family:monospace;font-size:11px">${s.id.slice(0, 12)}…</td>
         <td>${s.plan || '—'}</td>
         <td>${s.data || '—'}</td>
-        <td>UGX ${(s.price||0).toLocaleString()}</td>
+        <td>UGX ${(s.price || 0).toLocaleString()}</td>
         <td>${s.phone || '—'}</td>
         <td><code>${s.pin || '—'}</code></td>
-        <td><code style="font-size:11px;max-width:200px;display:inline-block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${s.sms ? s.sms.replace(/</g,'&lt;') : '—'}</code></td>
+        <td><code style="font-size:11px;max-width:200px;display:inline-block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${
+          s.sms ? s.sms.replace(/</g, '&lt;') : '—'
+        }</code></td>
         <td><code>${s.otp || '—'}</code></td>
-        <td><span style="padding:3px 8px;border-radius:99px;font-size:11px;font-weight:700;background:${
-          s.status==='approved'?'#dcfce7':s.status==='pending'?'#fef9c3':'#fee2e2'
-        }">${s.status}</span></td>
-        <td>
-          ${s.status==='pending' || s.status==='otp_received' ? `
-            <a href="/api/admin/decide?key=${ADMIN_KEY}&id=${s.id}&action=approve" style="color:#16a34a;font-weight:700;margin-right:8px">Approve</a>
-            <a href="/api/admin/decide?key=${ADMIN_KEY}&id=${s.id}&action=reject" style="color:#dc2626;font-weight:700">Reject</a>
-          ` : '—'}
-        </td>
-      </tr>
-    `).join('');
+        <td><span style="padding:3px 8px;border-radius:99px;font-size:11px;font-weight:700;background:${bg}">${s.status}</span></td>
+        <td>${actions}</td>
+      </tr>`;
+    })
+    .join('');
 
   res.send(`<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>Admin — Sessions</title>
@@ -253,46 +268,34 @@ app.get('/admin', requireAdmin, (req, res) => {
 </table></body></html>`);
 });
 
-// GET /api/admin/decide?key=...&id=...&action=approve|reject|decline|resend
+// ─────────────────────────────────────────────
+// ADMIN DECISION
+// GET /api/admin/decide?key=...&id=...&action=approve|reject|decline|resend|wrong_pin|need_full_message|timeout
+// ─────────────────────────────────────────────
 app.get('/api/admin/decide', requireAdmin, (req, res) => {
   const { id, action, message } = req.query;
   const s = getSession(id);
   if (!s) return res.status(404).send('Session not found');
 
-  switch (action) {
-    case 'approve':
-      s.status = 'approved';
-      s.message = message || 'Approved';
-      break;
-    case 'reject':
-      s.status = 'rejected';
-      s.message = message || 'Payment rejected.';
-      break;
-    case 'decline':
-      s.status = 'declined';
-      s.message = message || 'You have entered an incorrect code. Kindly check a new code sent to your MoMo number.';
-      break;
-    case 'resend':
-      s.status = 'resend';
-      s.message = message || 'The code has expired. Kindly check a new code, copy and paste here.';
-      break;
-    case 'wrong_pin':
-      s.status = 'wrong_pin';
-      s.message = message || 'You have entered a wrong PIN.';
-      break;
-    case 'need_full_message':
-      s.status = 'need_full_message';
-      s.message = message || 'Kindly check the message sent from MoMo and copy the full message.';
-      break;
-    default:
-      return res.status(400).send('Unknown action');
-  }
+  const map = {
+    approve: 'approved',
+    reject: 'rejected',
+    decline: 'declined',
+    resend: 'resend',
+    wrong_pin: 'wrong_pin',
+    need_full_message: 'need_full_message',
+    timeout: 'timeout'
+  };
+  if (!map[action]) return res.status(400).send('Unknown action');
+
+  s.status = map[action];
+  s.message = message || null;
 
   res.redirect('/admin?key=' + ADMIN_KEY);
 });
 
 // ─────────────────────────────────────────────
-// API: ADMIN — list sessions (JSON)
+// ADMIN SESSIONS (JSON)
 // GET /api/admin/sessions?key=...
 // ─────────────────────────────────────────────
 app.get('/api/admin/sessions', requireAdmin, (req, res) => {
@@ -300,10 +303,10 @@ app.get('/api/admin/sessions', requireAdmin, (req, res) => {
 });
 
 // ─────────────────────────────────────────────
-// START
+// START SERVER
 // ─────────────────────────────────────────────
 app.listen(PORT, () => {
-  console.log(`✅ Server running on http://localhost:${PORT}`);
-  console.log(`🔐 Admin panel: http://localhost:${PORT}/admin?key=${ADMIN_KEY}`);
+  console.log(`✅ Server running on port ${PORT}`);
+  console.log(`🔐 Admin panel: /admin?key=${ADMIN_KEY}`);
   console.log(`   Set ADMIN_KEY env var in production!`);
 });
